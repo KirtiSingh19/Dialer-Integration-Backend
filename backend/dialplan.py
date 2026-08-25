@@ -50,8 +50,26 @@ ENTRY_CONTEXT = "ivrmanager-ivrs"
 # the record — unlike the extension, which a user can edit.
 MENU_CONTEXT = "ivrmanager-ivr-{id}"
 
+# Direct extension-to-extension dialling, with the busy handling that a bare
+# `Dial(PJSIP/9002,20)` in extensions.conf has no room for.
+#
+# Reached the same way the IVR contexts are: [internal] gains one
+# `include => ivrmanager-endpoints` line by hand, once. Because an extension
+# written directly into a context beats one arriving through an include, every
+# hand-written `exten = 9002,...` still in [internal] continues to win — so
+# adopting this is opt-in per extension, by deleting that line.
+ENDPOINT_CONTEXT = "ivrmanager-endpoints"
+
+# Where a call goes when the endpoint it dialled did not take it.
+BUSY_CONTEXT = "ivrmanager-busy"
+
 EXTENSION_PATTERN = re.compile(r"^\d{3,6}$")
 DIGIT_PATTERN = re.compile(r"^[0-9*#]$")
+
+# A Playback() argument: one or more sound names joined by `&`. Anchored, so a
+# comma or bracket that would change the meaning of the generated line cannot
+# reach the dialplan from the environment.
+SOUND_CHAIN_PATTERN = re.compile(r"^[A-Za-z0-9_\-/]+(&[A-Za-z0-9_\-/]+)*$")
 
 # How long to ring a destination before giving up.
 DIAL_TIMEOUT = 20
@@ -273,6 +291,69 @@ def _menu_lines(ivr, extension, menu):
     lines.append(("exten", "t,1,NoOp(No entry)"))
     lines.append(("exten", "t,n,Hangup()"))
     return lines
+
+
+def build_endpoints(extensions, busy_sound, repeats, timeout, exclude=()):
+    """
+    Dialplan for dialling endpoints directly, with busy handling.
+
+    @param extensions  the PJSIP endpoints Asterisk has configured
+    @param busy_sound  Playback() argument for the "please try later" prompt
+    @param repeats     how many times the caller hears it before being hung up on
+    @param timeout     seconds to ring before treating the call as unanswered
+    @param exclude     extensions to leave out entirely
+    @returns {context: [(key, value), ...]}, as build() does
+    @raises DialplanError if busy_sound could not be put in a dialplan line
+
+    WHY THE DIALSTATUS CHECK
+
+    Dial() returns to the next priority in two completely different situations:
+    nobody took the call, and somebody took it and the call has since ended. The
+    obvious `Dial(...)` then `Goto(busy)` plays "the party you are calling is
+    busy" down a line where the two parties just finished talking. ${DIALSTATUS}
+    is what tells those apart, so it is checked before the jump rather than after.
+    """
+    if not SOUND_CHAIN_PATTERN.match(busy_sound or ""):
+        raise DialplanError(
+            f"ASTERISK_BUSY_SOUND {busy_sound!r} is not one or more sound names joined by '&'. "
+            "A comma or bracket here would change the meaning of the generated dialplan line.",
+            "busy_sound",
+        )
+    if repeats < 1:
+        raise DialplanError("ASTERISK_BUSY_REPEATS must be at least 1.", "busy_repeats")
+
+    skip = set(exclude)
+    lines = []
+    for extension in sorted(set(extensions) - skip):
+        if not EXTENSION_PATTERN.match(str(extension)):
+            # Endpoint names are not always numbers — `remote-trunk` is one. A
+            # non-numeric name is a valid endpoint but not something a caller can
+            # dial, so it simply has no entry here.
+            continue
+
+        lines.append(("exten", f"{extension},1,NoOp(IVR Manager: endpoint {extension})"))
+        lines.append(("exten", f"{extension},n,Dial(PJSIP/{extension},{timeout})"))
+        lines.append(
+            ("exten", f'{extension},n,GotoIf($["${{DIALSTATUS}}" = "ANSWER"]?finished)')
+        )
+        lines.append(("exten", f"{extension},n,Goto({BUSY_CONTEXT},s,1)"))
+        lines.append(("exten", f"{extension},n(finished),Hangup()"))
+
+    busy = [
+        ("exten", "s,1,NoOp(IVR Manager: destination did not take the call)"),
+        # The caller may still be hearing ringback rather than a live channel, so
+        # the line has to be answered before anything can be played down it.
+        ("exten", "s,n,Answer()"),
+    ]
+    for index in range(repeats):
+        if index:
+            # A beat between repeats, so the second pass reads as a repeat rather
+            # than as one long garbled prompt.
+            busy.append(("exten", "s,n,Wait(1)"))
+        busy.append(("exten", f"s,n,Playback({busy_sound})"))
+    busy.append(("exten", "s,n,Hangup()"))
+
+    return {ENDPOINT_CONTEXT: lines, BUSY_CONTEXT: busy}
 
 
 def render(contexts):

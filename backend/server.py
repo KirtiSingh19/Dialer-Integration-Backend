@@ -23,6 +23,7 @@ Run it with:  python server.py
 """
 
 import json
+import queue
 import re
 import traceback
 from http.cookies import CookieError, SimpleCookie
@@ -34,6 +35,7 @@ import mysql.connector
 import asterisk_ami
 import audio_store
 import auth
+import device_state
 import models
 import recordings
 from config import (
@@ -79,6 +81,14 @@ RANGE_HEADER = re.compile(r"^bytes=(\d*)-(\d*)$")
 # ceiling itself: without one, a bogus Content-Length would have the server read
 # an arbitrary amount into memory before rejecting it.
 MAX_BODY_BYTES = 256 * 1024
+
+# Open SSE streams allowed at once. Each one occupies a request thread for as
+# long as its browser tab lives, so this is a ceiling on how much of the pool a
+# few dashboards left open overnight can hold.
+MAX_EVENT_STREAMS = 16
+
+# How long an idle stream waits before writing a keep-alive comment.
+SSE_HEARTBEAT_SECONDS = 20.0
 
 
 class IVRHandler(BaseHTTPRequestHandler):
@@ -136,6 +146,61 @@ class IVRHandler(BaseHTTPRequestHandler):
         self._cors_headers()
         self.end_headers()
         self.wfile.write(data)
+
+    def _stream_device_state(self):
+        """
+        GET /api/asterisk/events — extension presence, as Server-Sent Events.
+
+        SSE rather than a WebSocket because this server is a threaded
+        http.server: an event stream is just a response with no Content-Length
+        that is never finished, which it can already do, while a WebSocket would
+        mean implementing the framing or taking on a dependency. Nothing flows
+        the other way, so the extra half of a socket would go unused.
+
+        The cost is a thread per open stream, held for as long as the browser
+        keeps the page open — hence the cap. Past it the browser is told to fall
+        back to polling rather than being left with a stream that never opens.
+        """
+        if device_state.subscriber_count() >= MAX_EVENT_STREAMS:
+            self.send_error_json(
+                "Too many open event streams. Refresh to retry, or the dashboard "
+                "will fall back to polling.",
+                status=503,
+            )
+            return
+
+        channel = device_state.subscribe()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            # Nginx buffers proxied responses by default, which would hold every
+            # event until the buffer filled and make a live stream look dead.
+            self.send_header("X-Accel-Buffering", "no")
+            self._cors_headers()
+            self.end_headers()
+
+            # The current picture first, so a browser that connects between
+            # changes paints something rather than waiting for the next one.
+            self._send_event(device_state.snapshot() | {"type": "snapshot"})
+
+            while True:
+                try:
+                    self._send_event(channel.get(timeout=SSE_HEARTBEAT_SECONDS))
+                except queue.Empty:
+                    # A comment line. Keeps proxies from timing the stream out,
+                    # and is how a browser that has gone away is noticed: the
+                    # write fails and this stream closes with it.
+                    self.wfile.write(b": keep-alive\n\n")
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass  # The browser navigated away. Entirely normal; nothing to log.
+        finally:
+            device_state.unsubscribe(channel)
+
+    def _send_event(self, payload):
+        self.wfile.write(f"data: {json.dumps(payload, default=str)}\n\n".encode("utf-8"))
+        self.wfile.flush()
 
     # ------------------------------------------------------------------ request
 
@@ -355,7 +420,15 @@ class IVRHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/asterisk/extensions":
-            self.send_json(asterisk_ami.extensions())
+            self.send_json(asterisk_ami.extensions(device_state.presence))
+            return
+
+        if path == "/api/asterisk/device-state":
+            self.send_json(device_state.snapshot())
+            return
+
+        if path == "/api/asterisk/events":
+            self._stream_device_state()
             return
 
         if path == "/api/asterisk/dialplan":
@@ -661,6 +734,14 @@ def main():
     print(f"[server] schema ready{': ' + ', '.join(changes) if changes else ' (no changes)'}")
     print(f"[server] audio stored in {audio_store.ensure_dir()}")
 
+    # Live FREE/BUSY. Started before the socket opens so the first dashboard to
+    # load already has a primed picture. A PBX that is down, or an AMI account
+    # without the call and system read classes, is reported through the API
+    # rather than being allowed to stop the server booting — the rest of the
+    # site works perfectly well without live presence.
+    device_state.start()
+    print("[server] device state listener started")
+
     httpd = ThreadingHTTPServer((API_HOST, API_PORT), IVRHandler)
     print(f"[server] IVR API running on http://{API_HOST}:{API_PORT}")
     try:
@@ -668,6 +749,7 @@ def main():
     except KeyboardInterrupt:
         print("\n[server] stopping")
     finally:
+        device_state.stop()
         httpd.server_close()
 
 

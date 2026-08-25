@@ -1,0 +1,40 @@
+# Backend-only ignore rules.
+#
+# The backend became a sibling of the frontend project in the v2 layout, so it
+# carries its own rules rather than inheriting them. Paths here are relative to
+# this directory.
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*~
+
+# Secrets. .env holds the MySQL password and the Asterisk AMI secret and must
+# never be committed. .env.example is the template and is deliberately kept.
+.env
+.env.*
+!.env.example
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+
+# Logs
+*.log
+
+# Uploaded audio prompts. User data, not source — the prompts the app ships with
+# live in the frontend project's assets/audio/ and are imported on first start.
+uploads/
+
+# NOTE: recordings/ is deliberately NOT ignored here. It holds audio of real
+# calls, captured by the frontend and uploaded through POST /api/recordings.
+# Tracking it is a considered choice, not an oversight — add `recordings/` below
+# if that changes.

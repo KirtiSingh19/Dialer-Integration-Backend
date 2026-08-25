@@ -25,7 +25,15 @@ change here.
 import socket
 
 import dialplan as dialplan_builder
-from config import ASTERISK, ASTERISK_MANAGED_FILE, ASTERISK_PARENT_CONTEXT
+from config import (
+    ASTERISK,
+    ASTERISK_BUSY_REPEATS,
+    ASTERISK_BUSY_SOUND,
+    ASTERISK_ENDPOINT_EXCLUDE,
+    ASTERISK_ENDPOINT_TIMEOUT,
+    ASTERISK_MANAGED_FILE,
+    ASTERISK_PARENT_CONTEXT,
+)
 
 # Only these keys from a pjsip.conf endpoint section are ever returned.
 #
@@ -81,11 +89,15 @@ class _Connection:
     are reassembled from a buffer because one recv() can straddle any number.
     """
 
-    def __init__(self, settings):
+    def __init__(self, settings, events=False):
         self.settings = settings
         self.sock = None
         self.buffer = b""
         self.greeting = ""
+        # Off for every request-shaped read below. device_state.py is the one
+        # caller that wants the event stream, and it is built to read a socket
+        # that talks unprompted.
+        self.events = events
 
     def __enter__(self):
         host, port = self.settings["host"], self.settings["port"]
@@ -169,7 +181,7 @@ class _Connection:
                 "Action": "Login",
                 "Username": self.settings["username"],
                 "Secret": self.settings["secret"],
-                "Events": "off",
+                "Events": "on" if self.events else "off",
             }
         )
         response = self._read_packet()
@@ -363,13 +375,23 @@ def status():
     return report
 
 
-def extensions():
+def extensions(presence_of=None):
     """
     The PJSIP extensions Asterisk knows about.
 
     Tries for live device state first and falls back to what is configured in
     pjsip.conf. `status_source` says which happened, so "configured" is never
     mistaken for "registered and ready".
+
+    @param presence_of  optional callable taking an extension and returning
+        'free', 'busy', 'ringing', 'unavailable' or 'unknown'
+
+    The presence lookup is passed in rather than imported. device_state.py builds
+    on this module, so reaching back for it here would be a cycle — and this
+    module's whole contract is that it holds no state between requests, which a
+    dependency on a long-lived listener would quietly break. Callers that want
+    live FREE/BUSY supply it; callers that do not get 'unknown' and this module
+    stays exactly as testable as it was.
     """
     result = {"success": False, "status_source": "", "message": "", "extensions": []}
 
@@ -384,6 +406,11 @@ def extensions():
                 # endpoints are still real data and still useful.
                 found = _endpoints_from_config(connection)
                 source = "pjsip.conf (configured, not live)"
+
+            for row in found:
+                row["presence"] = (
+                    presence_of(row["extension"]) if presence_of else "unknown"
+                )
 
             found.sort(key=lambda item: item["extension"])
             result.update(success=True, status_source=source, extensions=found)
@@ -423,6 +450,48 @@ def _batch(actions):
     return batches
 
 
+def _check_writable(connection, filename):
+    """
+    Prove Asterisk can save `filename` before we start changing it.
+
+    An UpdateConfig carrying no Action-NNNNNN headers makes Asterisk load the file
+    and write it straight back out, unchanged. That exercises the whole save path —
+    the same fopen() the real write depends on — with nothing at stake if it fails.
+
+    Worth the round trip because the real write is several messages. Without this,
+    a file Asterisk cannot save is discovered part way through, after earlier
+    batches have already landed, and the file is left half-rewritten.
+
+    It also turns Asterisk's answer into one somebody can act on. `ast_config_-
+    text_file_save` reports every failure as the same bare "Save of config failed",
+    which says nothing about which file, on which host, or why — and the cause is
+    almost always that the file on the PBX is not writable by the user Asterisk
+    runs as, while the config directory around it still is.
+    """
+    try:
+        connection.action(
+            "UpdateConfig",
+            action_id="check-writable",
+            SrcFilename=filename,
+            DstFilename=filename,
+            Reload="no",
+        )
+    except AsteriskPermissionError:
+        raise  # The AMI account itself is refused UpdateConfig; say so plainly.
+    except AsteriskError as error:
+        host = ASTERISK.get("host") or "the PBX"
+        raise AsteriskError(
+            f"Asterisk cannot write its own config file {filename} on {host}, so the "
+            f"dialplan could not be saved ({error}). Nothing was changed and Asterisk "
+            f"was not reloaded. This is a file permission problem on the PBX, not a "
+            f"problem with the IVR: the file exists and is readable, but the user "
+            f"Asterisk runs as may not write it. On {host}, run:  "
+            f"chown asterisk:asterisk /etc/asterisk/{filename} && "
+            f"chmod 660 /etc/asterisk/{filename}  "
+            f"(if that does not help, check lsattr for an immutable flag), then sync again."
+        ) from error
+
+
 def write_managed_file(connection, filename, contexts):
     """
     Replace the managed dialplan file with `contexts`.
@@ -432,10 +501,12 @@ def write_managed_file(connection, filename, contexts):
     messages is safe because the file persists between them — a category created
     in one message is there to be appended to in the next.
 
-    Batching costs the all-or-nothing write this used to have. A failure part way
-    through leaves the file inconsistent on disk, so the caller must not reload
-    after one: without a reload the previous dialplan stays loaded and calls are
-    unaffected, and the next successful sync rewrites the file wholesale.
+    Batching costs the all-or-nothing write this used to have, so the file is
+    checked for writability first — that catches the one failure that reliably
+    hits every batch equally, before any of them has landed. A failure part way
+    through still leaves the file inconsistent on disk, so the caller must not
+    reload after one: without a reload the previous dialplan stays loaded and
+    calls are unaffected, and the next successful sync rewrites the file wholesale.
 
     Only this file is touched. extensions.conf, pjsip.conf and every context the
     website does not own are never named in these actions.
@@ -448,6 +519,10 @@ def write_managed_file(connection, filename, contexts):
         existing = [name for name, _lines in _parse_getconfig(response)]
     except AsteriskError:
         connection.action("CreateConfig", Filename=filename, action_id="create-managed")
+
+    # After CreateConfig, so the first sync checks the file it just made rather
+    # than reporting a missing one as unwritable.
+    _check_writable(connection, filename)
 
     actions = [{"Action": "delcat", "Cat": name} for name in dict.fromkeys(existing)]
     for name, lines in contexts.items():
@@ -587,6 +662,21 @@ def sync_ivrs(ivrs, target):
                 )
 
             contexts = dialplan_builder.build(writable)
+
+            # Direct dialling with busy handling, for the same endpoints the menu
+            # destinations were just checked against. Written into the same file
+            # and in the same pass, so an IVR and the extensions it transfers to
+            # can never be generated from two different views of the PBX.
+            contexts.update(
+                dialplan_builder.build_endpoints(
+                    configured,
+                    ASTERISK_BUSY_SOUND,
+                    ASTERISK_BUSY_REPEATS,
+                    ASTERISK_ENDPOINT_TIMEOUT,
+                    ASTERISK_ENDPOINT_EXCLUDE,
+                )
+            )
+
             write_managed_file(connection, ASTERISK_MANAGED_FILE, contexts)
             reload_dialplan(connection)
 
@@ -597,6 +687,19 @@ def sync_ivrs(ivrs, target):
                     f"The dialplan was written and reloaded, but extension {result['extension']} "
                     f"is not registered in [{dialplan_builder.ENTRY_CONTEXT}]. Check that "
                     f"extensions.conf contains: #include \"{ASTERISK_MANAGED_FILE}\""
+                )
+
+            # The endpoint context needs its own `include` line, which is a
+            # hand edit to extensions.conf. A warning rather than a failure: the
+            # IVR sync this call was actually about has succeeded, and busy
+            # handling being unreached is a separate, recoverable thing to fix.
+            if not _registered_extensions(connection, dialplan_builder.ENDPOINT_CONTEXT):
+                warnings.append(
+                    f"Busy handling was written but [{dialplan_builder.ENDPOINT_CONTEXT}] is not "
+                    f"reachable. Add 'include => {dialplan_builder.ENDPOINT_CONTEXT}' to "
+                    f"[{ASTERISK_PARENT_CONTEXT}] in extensions.conf, and remove any hand-written "
+                    "exten lines for those extensions — a directly defined extension takes "
+                    "priority over an included one."
                 )
 
             result.update(

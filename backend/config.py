@@ -111,6 +111,49 @@ ASTERISK_MANAGED_FILE = os.environ.get("ASTERISK_MANAGED_FILE", "ivr_manager.con
 ASTERISK_PARENT_CONTEXT = os.environ.get("ASTERISK_PARENT_CONTEXT", "internal").strip()
 
 # ---------------------------------------------------------------------------
+# Busy handling / call waiting
+# ---------------------------------------------------------------------------
+
+# What a caller hears when the extension they dialled does not take the call —
+# because it rejected, because nobody answered in time, or because it is not
+# registered at all.
+#
+# Three stock prompts rather than one recorded line, deliberately. Prompts
+# uploaded through the website live on *this* machine; Asterisk plays from its
+# own sounds directory and there is no transfer between the two, so naming a
+# custom file here would leave a silent gap on every busy call until somebody
+# copied a .wav onto the PBX by hand. These three ship with
+# asterisk-core-sounds-en and together say "the party you are calling is
+# currently busy, please try your call again later".
+#
+# Override it with a single installed prompt if the exact wording matters more
+# than working out of the box. `&` chains files into one Playback.
+ASTERISK_BUSY_SOUND = os.environ.get(
+    "ASTERISK_BUSY_SOUND", "the-party-you-are-calling&is-curntly-busy&pls-try-call-later"
+).strip()
+
+# How many times the caller hears it before being hung up on.
+ASTERISK_BUSY_REPEATS = _int_env("ASTERISK_BUSY_REPEATS", 2)
+
+# How long an endpoint rings before the call is treated as unanswered. This is
+# what gives the "doesn't respond within a timeout" case its timeout, so it also
+# bounds how long a call-waiting notification stays on screen.
+ASTERISK_ENDPOINT_TIMEOUT = _int_env("ASTERISK_ENDPOINT_TIMEOUT", 20)
+
+# Extensions to leave out of the generated endpoint context.
+#
+# Normally unnecessary: an extension written directly into [internal] already
+# beats one reached through an `include`, so a hand-routed number keeps working
+# whether or not it also appears here. This exists for the case where that
+# hand-written line is later removed and the generated fallback would be wrong —
+# 9001 forwards to a trunk rather than to PJSIP/9001, for instance.
+ASTERISK_ENDPOINT_EXCLUDE = tuple(
+    part.strip()
+    for part in os.environ.get("ASTERISK_ENDPOINT_EXCLUDE", "").split(",")
+    if part.strip()
+)
+
+# ---------------------------------------------------------------------------
 # Audio storage
 # ---------------------------------------------------------------------------
 
@@ -123,7 +166,30 @@ AUDIO_DIR = Path(os.environ.get("AUDIO_DIR") or (BACKEND_DIR / "uploads"))
 
 # The three prompts shipped with the app, imported into the library on first run
 # so that every file in the system is handled the same way afterwards.
-SEED_AUDIO_DIR = PROJECT_DIR / "assets" / "audio"
+#
+# This used to be PROJECT_DIR / "assets" / "audio", which worked while the
+# backend sat inside the frontend project. In the v2 layout the two are siblings,
+# so the path has to reach across — and a wrong guess here is silent, because a
+# missing seed directory just means nothing is imported.
+#
+# Hence: an explicit override first, then the known layouts in order, so the
+# backend keeps working whether it is run from the new tree, the old one, or a
+# deployment that separates the halves entirely.
+_SEED_AUDIO_CANDIDATES = (
+    PROJECT_DIR / "Dialer Integration-Frontend" / "legacy" / "assets" / "audio",
+    PROJECT_DIR / "Dialer Integration-Frontend" / "react" / "public" / "assets" / "audio",
+    # Earlier layouts, kept so an older checkout still finds its prompts.
+    PROJECT_DIR / "IVR-Management-System" / "frontend" / "legacy" / "assets" / "audio",
+    PROJECT_DIR / "assets" / "audio",  # when the backend lived inside the project
+)
+
+SEED_AUDIO_DIR = Path(
+    os.environ.get("SEED_AUDIO_DIR")
+    or next(
+        (candidate for candidate in _SEED_AUDIO_CANDIDATES if candidate.is_dir()),
+        _SEED_AUDIO_CANDIDATES[0],
+    )
+)
 
 # A 20 MB ceiling is generous for a telephony prompt — an uncompressed 16-bit
 # 44.1 kHz WAV runs about 5 MB per minute — while still keeping one dropped file
